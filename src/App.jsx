@@ -1,4 +1,11 @@
 import { useEffect, useState } from "react";
+import {
+  MAX_DOCUMENT_COUNT,
+  readFileAsDataUrl,
+  validateSupportingFiles,
+  validateUploadFile
+} from "./modules/fileUploads.js";
+import { validateApplication } from "./modules/validation.js";
 
 const skillList = [
   { id: "python", name: "Python", side: "left" },
@@ -49,9 +56,21 @@ const emptyForm = {
   date: ""
 };
 
-function InputField({ form, onChange, label, name, type = "text", placeholder, min, max, step }) {
+function InputField({
+  form,
+  onChange,
+  label,
+  name,
+  type = "text",
+  placeholder,
+  min,
+  max,
+  maxLength,
+  inputMode,
+  error
+}) {
   return (
-    <label className="field">
+    <label className="field" data-field={name}>
       <span>{label}</span>
       <input
         type={type}
@@ -61,15 +80,19 @@ function InputField({ form, onChange, label, name, type = "text", placeholder, m
         placeholder={placeholder}
         min={min}
         max={max}
-        step={step}
+        maxLength={maxLength}
+        inputMode={inputMode}
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? `error-${name}` : undefined}
       />
+      {error && <span className="field-error" id={`error-${name}`}>{error}</span>}
     </label>
   );
 }
 
-function SkillRow({ skill, skills, onChange }) {
+function SkillRow({ skill, skills, onChange, error }) {
   return (
-    <div className="skill-row">
+    <div className="skill-row" data-field={`skill-${skill.id}`}>
       <strong>{skill.name}</strong>
       {skillLevels.map((level) => (
         <label key={level}>
@@ -84,6 +107,7 @@ function SkillRow({ skill, skills, onChange }) {
           {level}
         </label>
       ))}
+      {error && <span className="skill-error">Choose a level</span>}
     </div>
   );
 }
@@ -92,8 +116,12 @@ function App() {
   const [form, setForm] = useState(emptyForm);
   const [skills, setSkills] = useState({});
   const [terms, setTerms] = useState([false, false, false, false]);
-  const [photo, setPhoto] = useState("");
-  const [signature, setSignature] = useState("");
+  const [photo, setPhoto] = useState(null);
+  const [signature, setSignature] = useState(null);
+  const [supportingDocuments, setSupportingDocuments] = useState([]);
+  const [uploadErrors, setUploadErrors] = useState({});
+  const [touched, setTouched] = useState({});
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -107,10 +135,12 @@ function App() {
   function handleChange(event) {
     const { name, value } = event.target;
     setForm((previous) => ({ ...previous, [name]: value }));
+    setTouched((previous) => ({ ...previous, [name]: true }));
   }
 
   function handleSkillChange(id, level) {
     setSkills((previous) => ({ ...previous, [id]: level }));
+    setTouched((previous) => ({ ...previous, skills: true }));
   }
 
   function handleTermChange(index) {
@@ -119,32 +149,106 @@ function App() {
     );
   }
 
-  function readImage(event, type) {
+  async function handleImageUpload(event, type) {
+    const input = event.currentTarget;
     const file = event.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result !== "string") {
-        setPdfError(`The selected ${type} image could not be loaded.`);
-        return;
-      }
-      if (type === "photo") setPhoto(reader.result);
-      if (type === "signature") setSignature(reader.result);
-    };
-    reader.onerror = () => {
-      setPdfError(`Could not read the selected ${type} image. Please try another file.`);
-    };
-    reader.readAsDataURL(file);
+    const validationError = validateUploadFile(file, type);
+    if (validationError) {
+      setUploadErrors((previous) => ({ ...previous, [type]: validationError }));
+      input.value = "";
+      return;
+    }
+
+    try {
+      const data = await readFileAsDataUrl(file);
+      const upload = { name: file.name, type: file.type, size: file.size, data };
+      if (type === "photo") setPhoto(upload);
+      if (type === "signature") setSignature(upload);
+      setUploadErrors((previous) => ({ ...previous, [type]: "" }));
+    } catch (error) {
+      setUploadErrors((previous) => ({
+        ...previous,
+        [type]: error instanceof Error ? error.message : "The file could not be read."
+      }));
+    } finally {
+      input.value = "";
+    }
+  }
+
+  async function handleSupportingDocuments(event) {
+    const input = event.currentTarget;
+    const files = Array.from(event.target.files ?? []);
+    if (!files.length) return;
+
+    const validationError = validateSupportingFiles(files, supportingDocuments);
+    if (validationError) {
+      setUploadErrors((previous) => ({ ...previous, documents: validationError }));
+      input.value = "";
+      return;
+    }
+
+    try {
+      const uploads = await Promise.all(files.map(async (file, index) => ({
+        id: `${file.name}-${Date.now()}-${index}`,
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        data: await readFileAsDataUrl(file)
+      })));
+      setSupportingDocuments((previous) => [...previous, ...uploads]);
+      setUploadErrors((previous) => ({ ...previous, documents: "" }));
+    } catch (error) {
+      setUploadErrors((previous) => ({
+        ...previous,
+        documents: error instanceof Error ? error.message : "A selected file could not be read."
+      }));
+    } finally {
+      input.value = "";
+    }
+  }
+
+  function removeSupportingDocument(id) {
+    setSupportingDocuments((previous) => previous.filter((file) => file.id !== id));
+  }
+
+  const validationErrors = validateApplication({ form, skills, terms, photo, signature });
+
+  function getError(name) {
+    return (submitAttempted || touched[name]) ? validationErrors[name] : "";
+  }
+
+  function validateBeforeContinue() {
+    setSubmitAttempted(true);
+    const errors = validateApplication({ form, skills, terms, photo, signature });
+    const firstError = Object.keys(errors)[0];
+    if (firstError) {
+      window.setTimeout(() => {
+        const target = document.querySelector(`[data-field="${firstError}"]`);
+        target?.scrollIntoView({ behavior: "smooth", block: "center" });
+        target?.querySelector("input, textarea")?.focus();
+      }, 0);
+      return false;
+    }
+    return true;
   }
 
   async function createPdfBlob() {
     const { generateApplicationPdf } = await import("./modules/pdfGenerator.js");
-    const bytes = await generateApplicationPdf({ form, skills, terms, photo, signature });
+    const bytes = await generateApplicationPdf({
+      form,
+      skills,
+      terms,
+      photo: photo?.data ?? "",
+      signature: signature?.data ?? "",
+      supportingDocuments
+    });
     return new Blob([bytes], { type: "application/pdf" });
   }
 
   async function handlePreview() {
+    if (!validateBeforeContinue()) return;
     setIsGenerating(true);
     setPdfError("");
     try {
@@ -160,6 +264,7 @@ function App() {
   }
 
   async function handleDownload() {
+    if (!validateBeforeContinue()) return;
     setIsGenerating(true);
     setPdfError("");
     try {
@@ -199,6 +304,8 @@ function App() {
         .section-title { margin: 0 0 10px; padding-bottom: 7px; border-bottom: 1px solid #b9bec5; font-size: 17px; }
         .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; }
         .field input, .field textarea { width: 100%; padding: 9px 10px; border: 1px solid #adb5bf; border-radius: 2px; color: #222; font: inherit; font-weight: 400; }
+        .field input[aria-invalid="true"], .field textarea[aria-invalid="true"] { border-color: #b42318; }
+        .field-error, .upload-error { color: #b42318; font-size: 12px; font-weight: 400; }
         .field textarea { resize: vertical; }
         .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
         .choices { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; font-size: 13px; }
@@ -206,16 +313,22 @@ function App() {
         input[type="radio"], input[type="checkbox"] { accent-color: #111; }
         .address-layout { display: grid; grid-template-columns: minmax(0, 1fr) 190px; gap: 18px; align-items: start; }
         .address-fields { display: grid; gap: 12px; }
-        .photo-panel { display: grid; gap: 9px; }
-        .photo-box { display: grid; place-items: center; min-height: 190px; padding: 10px; border: 1px dashed #8a929c; color: #626b76; text-align: center; font-size: 13px; }
+        .photo-panel { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+        .upload-card { display: grid; align-content: start; gap: 9px; min-width: 0; }
+        .photo-box { display: grid; place-items: center; min-height: 150px; padding: 10px; border: 1px dashed #8a929c; color: #626b76; text-align: center; font-size: 13px; }
         .photo-box img { max-width: 100%; max-height: 165px; object-fit: contain; }
         .upload { display: block; font-size: 12px; }
         .upload input { display: block; width: 100%; margin-top: 5px; font-size: 12px; }
+        .remove-upload { justify-self: start; padding: 5px 8px; border: 1px solid #8a929c; border-radius: 3px; background: white; cursor: pointer; font-size: 12px; }
+        .document-list { display: grid; gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; }
+        .document-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border: 1px solid #d5d9df; font-size: 12px; }
+        .document-name { overflow-wrap: anywhere; }
         .skill-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
         .skill-column { min-width: 0; }
         .skill-row { display: grid; grid-template-columns: minmax(76px, 1fr) repeat(3, auto); align-items: center; gap: 5px; min-height: 39px; padding: 6px 5px; border-bottom: 1px solid #d5d9df; font-size: 11px; }
         .skill-row strong { font-size: 12px; }
         .skill-row label { white-space: nowrap; gap: 3px; }
+        .skill-error { grid-column: 1 / -1; color: #b42318; font-size: 10px; }
         .terms { display: grid; gap: 12px; font-size: 13px; }
         .terms label { align-items: flex-start; line-height: 1.45; }
         .terms input { flex: 0 0 auto; margin-top: 2px; }
@@ -230,19 +343,17 @@ function App() {
         .preview-dialog { display: flex; flex-direction: column; width: min(100%, 1000px); height: min(92vh, 1050px); padding: 16px; border-radius: 6px; background: white; box-shadow: 0 12px 40px #0005; }
         .preview-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 12px; }
         .preview-header h2 { margin: 0; font-size: 18px; }
-        .preview-frame { flex: 1; width: 100%; min-height: 0; border: 1px solid #999; filter: grayscale(100%); }
+        .preview-frame { flex: 1; width: 100%; min-height: 0; border: 1px solid #999; }
         @media (max-width: 700px) {
           .page { width: 100%; margin: 0; padding: 22px 16px; box-shadow: none; }
           .header-row { align-items: flex-start; flex-direction: column; }
           .header-actions { justify-content: flex-start; }
           .address-layout { grid-template-columns: minmax(0, 1fr); }
-          .photo-panel { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; }
-          .photo-box { min-height: 150px; }
+          .photo-panel { grid-template-columns: minmax(0, 1fr); }
           .skill-grid { grid-template-columns: minmax(0, 1fr); }
         }
         @media (max-width: 420px) {
           .grid { grid-template-columns: minmax(0, 1fr); }
-          .photo-panel { grid-template-columns: minmax(0, 1fr); }
           .skill-row { grid-template-columns: minmax(68px, 1fr) repeat(3, auto); gap: 3px; font-size: 10px; }
           .skill-row strong { font-size: 11px; }
           .choices { gap: 10px; }
@@ -283,7 +394,7 @@ function App() {
 
       <section className="section">
         <h2 className="section-title">Area of Interest <small>(Tick only one)</small></h2>
-        <div className="choices">
+        <div className="choices" data-field="interest">
           {["Enterprise/Web/Mobile/AI", "Sales/Marketing"].map((item) => (
             <label key={item}>
               <input
@@ -296,14 +407,23 @@ function App() {
               {item}
             </label>
           ))}
+          {getError("interest") && <span className="field-error" role="alert">{getError("interest")}</span>}
         </div>
       </section>
 
       <section className="section">
         <h2 className="section-title">Personal Details</h2>
         <div className="grid">
-          <InputField form={form} onChange={handleChange} label="Name as in SSC" name="name" />
-          <InputField form={form} onChange={handleChange} label="Aadhaar Number" name="aadhaar" />
+          <InputField form={form} onChange={handleChange} label="Name as in SSC" name="name" error={getError("name")} />
+          <InputField
+            form={form}
+            onChange={handleChange}
+            label="Aadhaar Number"
+            name="aadhaar"
+            inputMode="numeric"
+            maxLength={12}
+            error={getError("aadhaar")}
+          />
         </div>
       </section>
 
@@ -313,50 +433,136 @@ function App() {
           <div className="address-fields">
             <label className="field">
               <span>Address</span>
-              <textarea rows="2" name="address" value={form.address} onChange={handleChange} />
+              <textarea
+                rows="2"
+                name="address"
+                value={form.address}
+                onChange={handleChange}
+                aria-invalid={Boolean(getError("address"))}
+                aria-describedby={getError("address") ? "error-address" : undefined}
+              />
+              {getError("address") && <span className="field-error" id="error-address">{getError("address")}</span>}
             </label>
             <div className="grid">
-              <InputField form={form} onChange={handleChange} label="City" name="city" />
-              <InputField form={form} onChange={handleChange} label="Pin" name="pin" />
+              <InputField form={form} onChange={handleChange} label="City" name="city" error={getError("city")} />
+              <InputField
+                form={form}
+                onChange={handleChange}
+                label="Pin"
+                name="pin"
+                inputMode="numeric"
+                maxLength={6}
+                error={getError("pin")}
+              />
             </div>
-            <InputField form={form} onChange={handleChange} label="Email ID" name="email" type="email" />
-            <InputField form={form} onChange={handleChange} label="Mobile Number" name="mobile" type="tel" />
+            <InputField form={form} onChange={handleChange} label="Email ID" name="email" type="email" error={getError("email")} />
+            <InputField
+              form={form}
+              onChange={handleChange}
+              label="Mobile Number"
+              name="mobile"
+              type="tel"
+              inputMode="numeric"
+              maxLength={10}
+              error={getError("mobile")}
+            />
           </div>
           <div className="photo-panel">
-            <div className="photo-box">
-              {photo ? <img src={photo} alt="Passport photograph preview" /> : <span>Affix your passport photograph and sign across it</span>}
+            <div className="upload-card" data-field="photo">
+              <div className="photo-box">
+                {photo ? <img src={photo.data} alt="Passport photograph preview" /> : <span>Passport photograph</span>}
+              </div>
+              <label className="upload">
+                Passport photograph (JPG, JPEG, or PNG; max 5 MB)
+                <input
+                  type="file"
+                  name="photo"
+                  accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                  onChange={(event) => handleImageUpload(event, "photo")}
+                  aria-invalid={Boolean(uploadErrors.photo || getError("photo"))}
+                />
+              </label>
+              {photo && (
+                <button className="remove-upload" type="button" onClick={() => setPhoto(null)}>
+                  Remove {photo.name}
+                </button>
+              )}
+              {(uploadErrors.photo || getError("photo")) && (
+                <span className="upload-error" role="alert">{uploadErrors.photo || getError("photo")}</span>
+              )}
             </div>
-            <label className="upload">
-              Passport photograph
-              <input type="file" accept="image/png,image/jpeg" onChange={(event) => readImage(event, "photo")} />
-            </label>
-            <label className="upload">
-              Signature
-              <input type="file" accept="image/png,image/jpeg" onChange={(event) => readImage(event, "signature")} />
-            </label>
+            <div className="upload-card" data-field="signature">
+              <div className="photo-box">
+                {signature ? <img src={signature.data} alt="Signature preview" /> : <span>Applicant signature</span>}
+              </div>
+              <label className="upload">
+                Signature (JPG, JPEG, or PNG; max 5 MB)
+                <input
+                  type="file"
+                  name="signature"
+                  accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                  onChange={(event) => handleImageUpload(event, "signature")}
+                  aria-invalid={Boolean(uploadErrors.signature || getError("signature"))}
+                />
+              </label>
+              {signature && (
+                <button className="remove-upload" type="button" onClick={() => setSignature(null)}>
+                  Remove {signature.name}
+                </button>
+              )}
+              {(uploadErrors.signature || getError("signature")) && (
+                <span className="upload-error" role="alert">{uploadErrors.signature || getError("signature")}</span>
+              )}
+            </div>
           </div>
+        </div>
+        <div className="section" data-field="documents">
+          <h3 className="section-title">Supporting Documents <small>(Optional; up to {MAX_DOCUMENT_COUNT}, 10 MB each, 20 MB total)</small></h3>
+          <label className="upload">
+            Add supporting documents (JPG, JPEG, PNG, or PDF)
+            <input
+              type="file"
+              name="documents"
+              accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
+              multiple
+              onChange={handleSupportingDocuments}
+              aria-invalid={Boolean(uploadErrors.documents)}
+            />
+          </label>
+          {uploadErrors.documents && <p className="upload-error" role="alert">{uploadErrors.documents}</p>}
+          {supportingDocuments.length > 0 && (
+            <ul className="document-list" aria-label="Uploaded supporting documents">
+              {supportingDocuments.map((file) => (
+                <li className="document-item" key={file.id}>
+                  <span className="document-name">{file.name}</span>
+                  <button className="remove-upload" type="button" onClick={() => removeSupportingDocument(file.id)}>
+                    Remove
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </section>
 
       <section className="section">
         <h2 className="section-title">Qualification</h2>
         <div className="grid">
-          <InputField form={form} onChange={handleChange} label="Degree" name="degree" />
-          <InputField form={form} onChange={handleChange} label="Specialization" name="specialization" />
-          <InputField form={form} onChange={handleChange} label="University Name and City" name="university" />
+          <InputField form={form} onChange={handleChange} label="Degree" name="degree" error={getError("degree")} />
+          <InputField form={form} onChange={handleChange} label="Specialization" name="specialization" error={getError("specialization")} />
+          <InputField form={form} onChange={handleChange} label="University Name and City" name="university" error={getError("university")} />
           <InputField
             form={form}
             onChange={handleChange}
             label="Year of pass (YYYY)"
             name="year"
-            type="number"
             placeholder="2027"
-            min="1900"
-            max="2100"
-            step="1"
+            inputMode="numeric"
+            maxLength={4}
+            error={getError("year")}
           />
-          <InputField form={form} onChange={handleChange} label="College Name and City" name="college" />
-          <InputField form={form} onChange={handleChange} label="CGPA" name="cgpa" />
+          <InputField form={form} onChange={handleChange} label="College Name and City" name="college" error={getError("college")} />
+          <InputField form={form} onChange={handleChange} label="CGPA" name="cgpa" inputMode="decimal" error={getError("cgpa")} />
         </div>
       </section>
 
@@ -366,7 +572,13 @@ function App() {
           {["left", "right"].map((side) => (
             <div className="skill-column" key={side}>
               {skillList.filter((skill) => skill.side === side).map((skill) => (
-                <SkillRow key={skill.id} skill={skill} skills={skills} onChange={handleSkillChange} />
+                <SkillRow
+                  key={skill.id}
+                  skill={skill}
+                  skills={skills}
+                  onChange={handleSkillChange}
+                  error={(submitAttempted || touched.skills) && validationErrors[`skill-${skill.id}`]}
+                />
               ))}
             </div>
           ))}
@@ -376,17 +588,19 @@ function App() {
       <section className="section">
         <h2 className="section-title">Terms and Conditions</h2>
         <p>Tick against each of the terms and conditions below:</p>
-        <div className="terms">
+        <div className="terms" data-field="terms">
           {conditions.map((condition, index) => (
             <label key={condition}>
               <input
                 type="checkbox"
+                name="terms"
                 checked={terms[index]}
                 onChange={() => handleTermChange(index)}
               />
               {condition}
             </label>
           ))}
+          {getError("terms") && <span className="field-error" role="alert">{getError("terms")}</span>}
         </div>
       </section>
 
@@ -400,19 +614,20 @@ function App() {
             value={form.name}
             onChange={handleChange}
             aria-label="Name in declaration"
+            aria-invalid={Boolean(getError("name"))}
           />{" "}
           am applying for an internship at Koyya Enterprises Private Limited, to get myself exposed to the contemporary industry practices. By signing, I hereby declare that the above information is correct to the best of my knowledge. I understand that falsification of information may prevent me from being hired or lead to my dismissal if hired. Also, I agree to the terms and conditions specified above.
         </p>
         <div className="grid">
-          <InputField form={form} onChange={handleChange} label="Place" name="place" />
-          <InputField form={form} onChange={handleChange} label="Date" name="date" type="date" />
+          <InputField form={form} onChange={handleChange} label="Place" name="place" error={getError("place")} />
+          <InputField form={form} onChange={handleChange} label="Date" name="date" type="date" error={getError("date")} />
         </div>
-        <label className="upload">
-          Signature
+        <div className="upload">
+          Signature preview
           <div className="signature-preview">
-            {signature && <img src={signature} alt="Applicant signature preview" />}
+            {signature && <img src={signature.data} alt="Applicant signature preview" />}
           </div>
-        </label>
+        </div>
       </section>
 
       <footer className="footer">
@@ -430,9 +645,19 @@ function App() {
           <section className="preview-dialog" role="dialog" aria-modal="true" aria-labelledby="preview-title">
             <div className="preview-header">
               <h2 id="preview-title">Filled Application PDF Preview</h2>
-              <button type="button" className="header-button" onClick={() => setPreviewOpen(false)}>
-                Close preview
-              </button>
+              <div className="header-actions">
+                <button
+                  type="button"
+                  className="header-button primary"
+                  onClick={handleDownload}
+                  disabled={isGenerating}
+                >
+                  {isGenerating ? "Preparing PDF..." : "Confirm and download"}
+                </button>
+                <button type="button" className="header-button" onClick={() => setPreviewOpen(false)}>
+                  Back to edit
+                </button>
+              </div>
             </div>
             <iframe className="preview-frame" src={previewUrl} title="Filled internship application PDF" />
           </section>

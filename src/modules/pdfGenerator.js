@@ -218,7 +218,76 @@ export function createOverlayDocument({ form, skills, terms, photo, signature, p
   );
 }
 
-export async function generateApplicationPdf({ form, skills, terms, photo, signature }) {
+function dataUrlToBytes(dataUrl) {
+  const encoded = dataUrl.slice(dataUrl.indexOf(",") + 1);
+  const binary = atob(encoded);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function printableFileName(name) {
+  return name.replace(/[^\x20-\x7E]/g, "?");
+}
+
+async function appendSupportingDocuments(template, documents, pageSize) {
+  const margin = 36;
+
+  for (const document of documents) {
+    const extension = document.name.slice(document.name.lastIndexOf(".")).toLowerCase();
+    const fileBytes = dataUrlToBytes(document.data);
+    if (extension === ".pdf") {
+      let attachedPdf;
+      try {
+        attachedPdf = await PDFDocument.load(fileBytes);
+      } catch (error) {
+        const detail = error instanceof Error ? ` ${error.message}` : "";
+        throw new Error(`Could not open supporting PDF "${document.name}".${detail}`);
+      }
+
+      const cover = template.addPage([pageSize.width, pageSize.height]);
+      cover.drawText("Supporting document", { x: margin, y: pageSize.height - 60, size: 18 });
+      cover.drawText(printableFileName(document.name), {
+        x: margin,
+        y: pageSize.height - 90,
+        size: 11,
+        maxWidth: pageSize.width - margin * 2
+      });
+      const pages = await template.copyPages(attachedPdf, attachedPdf.getPageIndices());
+      pages.forEach((page) => template.addPage(page));
+      continue;
+    }
+
+    const image = extension === ".png"
+      ? await template.embedPng(fileBytes)
+      : await template.embedJpg(fileBytes);
+    const page = template.addPage([pageSize.width, pageSize.height]);
+    const maxWidth = pageSize.width - margin * 2;
+    const maxHeight = pageSize.height - margin * 2 - 30;
+    const scale = Math.min(maxWidth / image.width, maxHeight / image.height);
+    const width = image.width * scale;
+    const height = image.height * scale;
+    page.drawImage(image, {
+      x: (pageSize.width - width) / 2,
+      y: margin + 30 + (maxHeight - height) / 2,
+      width,
+      height
+    });
+    page.drawText(printableFileName(document.name), {
+      x: margin,
+      y: margin / 2,
+      size: 10,
+      maxWidth
+    });
+  }
+}
+
+export async function generateApplicationPdf({
+  form,
+  skills,
+  terms,
+  photo,
+  signature,
+  supportingDocuments = []
+}) {
   const response = await fetch(templateUrl);
   if (!response.ok) {
     throw new Error(`Could not load the original PDF template (${response.status}).`);
@@ -245,6 +314,7 @@ export async function generateApplicationPdf({ form, skills, terms, photo, signa
     height: pageSize.height
   });
 
+  await appendSupportingDocuments(template, supportingDocuments, pageSize);
   template.setTitle("KEPL Internship Application");
   return template.save();
 }
